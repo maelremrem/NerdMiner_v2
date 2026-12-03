@@ -32,6 +32,10 @@ DisplayDriver *currentDisplayDriver = &amoledDisplayDriver;
 DisplayDriver *currentDisplayDriver = &dongleDisplayDriver;
 #endif
 
+#ifdef ESP32_2424S012
+DisplayDriver *currentDisplayDriver = &esp32_2424S012Driver;
+#endif
+
 #ifdef ESP32_2432S028R
 DisplayDriver *currentDisplayDriver = &esp32_2432S028RDriver;
 #endif

@@ -1,0 +1,36 @@
+name: ESP32-2424S012 build
+
+on:
+  push:
+    branches: [feature/esp32-2424s012]
+  pull_request:
+    paths:
+      - 'platformio.ini'
+      - 'src/**'
+      - 'lib/**'
+      - '.github/workflows/esp32-2424s012.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install platformio
+      - run: pio run -e ESP32-2424S012
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ESP32-2424S012-firmware
+          path: |
+            firmware/**/*.bin
+            .pio/build/ESP32-2424S012/*.bin
+          include-hidden-files: true
+          if-no-files-found: error
