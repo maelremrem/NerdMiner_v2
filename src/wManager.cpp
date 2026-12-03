@@ -107,9 +107,20 @@ void saveConfigCallback()
     nvMem.saveConfig(&Settings);
 } */
 
+#if defined(ESP32_2424S012)
+static void applyRoundWifiPower()
+{
+    const bool ok = WiFi.setTxPower(WIFI_POWER_8_5dBm);
+    Serial.printf("[2424S012] Wi-Fi TX limit 8.5 dBm: %s\n", ok ? "OK" : "not applied");
+}
+#endif
+
 void configModeCallback(WiFiManager* myWiFiManager)
 // Called when config mode launched
 {
+#if defined(ESP32_2424S012)
+    applyRoundWifiPower();
+#endif
     Serial.println("Entered Configuration Mode");
     drawSetupScreen();
     Serial.print("Config SSID: ");
@@ -159,7 +170,19 @@ void init_WifiManager()
     }
 #endif
     // Explicitly set WiFi mode
+#if defined(ESP32_2424S012)
+    // Reapply after either interface starts, including WiFiManager AP transitions.
+    WiFi.onEvent([](WiFiEvent_t event) {
+        applyRoundWifiPower();
+    }, ARDUINO_EVENT_WIFI_STA_START);
+    WiFi.onEvent([](WiFiEvent_t event) {
+        applyRoundWifiPower();
+    }, ARDUINO_EVENT_WIFI_AP_START);
+#endif
     WiFi.mode(WIFI_STA);
+#if defined(ESP32_2424S012)
+    applyRoundWifiPower();
+#endif
 
     if (!nvMem.loadConfig(&Settings))
     {
