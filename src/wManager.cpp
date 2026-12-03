@@ -110,8 +110,8 @@ void saveConfigCallback()
 #if defined(ESP32_2424S012)
 static void applyRoundWifiPower()
 {
-    const bool ok = WiFi.setTxPower(WIFI_POWER_8_5dBm);
-    Serial.printf("[2424S012] Wi-Fi TX limit 8.5 dBm: %s\n", ok ? "OK" : "not applied");
+    const bool ok = WiFi.setTxPower(WIFI_POWER_5dBm);
+    Serial.printf("[2424S012] Wi-Fi TX limit 5 dBm: %s\n", ok ? "OK" : "not applied");
 }
 #endif
 
@@ -218,7 +218,24 @@ void init_WifiManager()
     //Advanced settings
     wm.setConfigPortalBlocking(false); //Hacemos que el portal no bloquee el firmware
     wm.setConnectTimeout(40); // how long to try to connect for before continuing
+#if defined(ESP32_2424S012)
+    wm.setConfigPortalTimeout(0);
+    wm.setCaptivePortalEnable(true);
+    wm.setAPStaticIPConfig(IPAddress(192,168,4,1), IPAddress(192,168,4,1), IPAddress(255,255,255,0));
+    wm.setWiFiAPChannel(1);
+    wm.setDebugOutput(true);
+    wm.setWebServerCallback([]() {
+        Serial.println("[2424S012] HTTP portal setup on port 80");
+    });
+    WiFi.onEvent([](WiFiEvent_t event) {
+        Serial.println("[2424S012] AP client associated");
+    }, ARDUINO_EVENT_WIFI_AP_STACONNECTED);
+    WiFi.onEvent([](WiFiEvent_t event) {
+        Serial.println("[2424S012] AP client assigned IP by DHCP");
+    }, ARDUINO_EVENT_WIFI_AP_STAIPASSIGNED);
+#else
     wm.setConfigPortalTimeout(180); // auto close configportal after n seconds
+#endif
     // wm.setCaptivePortalEnable(false); // disable captive portal redirection
     // wm.setAPClientCheck(true); // avoid timeout if client connected to softap
     //wm.setTimeout(120);
