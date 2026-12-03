@@ -31,7 +31,7 @@ void line(const String &value, int y, int width, int size = 1,
   tft.setTextPadding(0);
 }
 
-void init()
+void initRoundDisplay()
 {
   tft.init();
   tft.setRotation(rotation);
@@ -116,7 +116,7 @@ CyclicScreenFunction screens[] = {minerScreen, statsScreen};
 }
 
 DisplayDriver esp32_2424S012Driver = {
-    init, toggleBacklight, rotate, loading, setupScreen, screens, noop, noop,
+    initRoundDisplay, toggleBacklight, rotate, loading, setupScreen, screens, noop, noop,
     SCREENS_ARRAY_SIZE(screens), 0, W, H};
 
 #endif
