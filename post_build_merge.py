@@ -126,7 +126,7 @@ def create_merged_firmware(source, target, env):
         return
     
     # Auto-detect ESP32 type
-    esp_type = detect_esp32_type(bootloader_file) if bootloader_file.exists() else 'ESP32'
+    esp_type = 'ESP32-C3' if env_name == 'ESP32-2424S012' else (detect_esp32_type(bootloader_file) if bootloader_file.exists() else 'ESP32')
     addresses = get_memory_layout(esp_type)
     
     print(f"📱 Detected: {esp_type} (bootloader at 0x{addresses['bootloader']:04X})")
