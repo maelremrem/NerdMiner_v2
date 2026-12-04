@@ -210,6 +210,8 @@ static void initRoundWifi(const char* apName)
         WiFi.setSleep(false);
         applyRoundWifiPower();
 
+        const esp_err_t protocol = esp_wifi_set_protocol(WIFI_IF_AP, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G);
+        Serial.printf("[2424S012] AP 802.11b/g only: %s\n", esp_err_to_name(protocol));
         if (!WiFi.softAP(apName, DEFAULT_WIFIPW, 1, 0, 4)) {
             Serial.println("[2424S012] softAP failed");
             delay(1000);
@@ -270,9 +272,60 @@ static void initRoundWifi(const char* apName)
         });
         server.begin();
         Serial.printf("[2424S012] HTTP ready on port 80; heap=%u\n", ESP.getFreeHeap());
+        Serial.println("[2424S012] USB setup: send CONFIG followed by a JSON object and newline.");
+        String usbLine;
+        bool usbOverflow = false;
         unsigned long lastLog = millis();
         while (!submitted) {
             server.handleClient();
+            while (Serial.available() && !submitted) {
+                const char ch = static_cast<char>(Serial.read());
+                if (ch == '\r') continue;
+                if (ch != '\n') {
+                    if (usbLine.length() < 1024 && !usbOverflow) usbLine += ch;
+                    else usbOverflow = true;
+                    continue;
+                }
+                if (!usbOverflow && usbLine.startsWith("CONFIG ")) {
+                    StaticJsonDocument<768> doc;
+                    const auto error = deserializeJson(doc, usbLine.c_str() + 7);
+                    if (!error) {
+                        const String newSsid = doc["ssid"] | "";
+                        const String newPassword = doc["password"] | "";
+                        const String wallet = doc["wallet"] | "";
+                        const String pool = doc["pool"] | DEFAULT_POOLURL;
+                        const String poolPass = doc["poolpass"] | DEFAULT_POOLPASS;
+                        const int port = doc["port"] | DEFAULT_POOLPORT;
+                        const int zone = doc["timezone"] | DEFAULT_TIMEZONE;
+                        if (newSsid.length() && newSsid.length() <= 32 &&
+                            newPassword.length() <= 64 &&
+                            (!newPassword.length() || newPassword.length() >= 8) &&
+                            wallet.length() && wallet.length() < sizeof(candidate.BtcWallet) &&
+                            pool.length() && pool.length() <= 79 &&
+                            poolPass.length() < sizeof(candidate.PoolPassword) &&
+                            port >= 1 && port <= 65535 && zone >= -12 && zone <= 14) {
+                            ssid = newSsid;
+                            password = newPassword;
+                            candidate.PoolAddress = pool;
+                            strlcpy(candidate.BtcWallet, wallet.c_str(), sizeof(candidate.BtcWallet));
+                            strlcpy(candidate.PoolPassword, poolPass.c_str(), sizeof(candidate.PoolPassword));
+                            candidate.PoolPort = port;
+                            candidate.Timezone = zone;
+                            candidate.saveStats = doc["stats"] | false;
+                            submitted = true;
+                            Serial.println("[2424S012] USB configuration accepted; connecting to Wi-Fi");
+                        } else {
+                            Serial.println("[2424S012] Invalid USB configuration fields");
+                        }
+                    } else {
+                        Serial.println("[2424S012] Invalid USB JSON");
+                    }
+                } else if (usbOverflow) {
+                    Serial.println("[2424S012] USB configuration too long");
+                }
+                usbLine = "";
+                usbOverflow = false;
+            }
             if (millis() - lastLog >= 10000UL) {
                 lastLog = millis();
                 Serial.printf("[2424S012] Portal alive: clients=%u heap=%u\n",
