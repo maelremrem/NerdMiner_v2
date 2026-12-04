@@ -18,6 +18,11 @@
 
 #include <ArduinoJson.h>
 #include <esp_flash.h>
+#if defined(ESP32_2424S012)
+#include <WebServer.h>
+#include <esp_netif.h>
+#include <esp_wifi.h>
+#endif
 
 
 // Flag for saving data
@@ -39,7 +44,7 @@ String readCustomAPName() {
     
     // Leer directamente desde flash
     const size_t DATA_SIZE = 128;
-    uint8_t buffer[DATA_SIZE];
+    uint8_t buffer[DATA_SIZE + 1];
     memset(buffer, 0, DATA_SIZE); // Clear buffer
     
     // Leer desde 0x3F0000
@@ -53,7 +58,7 @@ String readCustomAPName() {
     String data = String((char*)buffer);
     
     // Debug: show raw data read
-    Serial.printf("DEBUG: Raw flash data: '%s'\n", data.c_str());
+    // Do not dump unstructured flash bytes to the serial terminal.
     
     if (data.startsWith("WEBFLASHER_CONFIG:")) {
         Serial.println("DEBUG: Found WEBFLASHER_CONFIG marker");
@@ -107,9 +112,20 @@ void saveConfigCallback()
     nvMem.saveConfig(&Settings);
 } */
 
+#if defined(ESP32_2424S012)
+static void applyRoundWifiPower()
+{
+    const bool ok = WiFi.setTxPower(WIFI_POWER_8_5dBm);
+    Serial.printf("[2424S012] Wi-Fi TX limit 8.5 dBm: %s\n", ok ? "OK" : "not applied");
+}
+#endif
+
 void configModeCallback(WiFiManager* myWiFiManager)
 // Called when config mode launched
 {
+#if defined(ESP32_2424S012)
+    applyRoundWifiPower();
+#endif
     Serial.println("Entered Configuration Mode");
     drawSetupScreen();
     Serial.print("Config SSID: ");
@@ -128,6 +144,220 @@ void reset_configuration()
     ESP.restart();
 }
 
+#if defined(ESP32_2424S012)
+static void roundDhcpStatus()
+{
+    esp_netif_t* ap = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+    if (!ap) {
+        Serial.println("[2424S012] AP netif missing");
+        return;
+    }
+    esp_netif_dhcp_status_t status;
+    esp_err_t err = esp_netif_dhcps_get_status(ap, &status);
+    if (err == ESP_OK && status != ESP_NETIF_DHCP_STARTED) {
+        Serial.printf("[2424S012] DHCP start: %s\n", esp_err_to_name(esp_netif_dhcps_start(ap)));
+        err = esp_netif_dhcps_get_status(ap, &status);
+    }
+    Serial.printf("[2424S012] DHCP: %s\n",
+                  err == ESP_OK && status == ESP_NETIF_DHCP_STARTED ? "RUNNING" : "NOT RUNNING");
+}
+
+static bool waitRoundConnection()
+{
+    const unsigned long start = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - start < 30000UL) delay(100);
+    return WiFi.status() == WL_CONNECTED;
+}
+
+static void initRoundWifi(const char* apName)
+{
+    WiFi.persistent(true);
+    WiFi.setAutoReconnect(false);
+    WiFi.onEvent([](WiFiEvent_t) {
+        Serial.println("[2424S012] AP client associated");
+    }, ARDUINO_EVENT_WIFI_AP_STACONNECTED);
+    WiFi.onEvent([](WiFiEvent_t) {
+        Serial.println("[2424S012] AP client received DHCP lease");
+    }, ARDUINO_EVENT_WIFI_AP_STAIPASSIGNED);
+    WiFi.onEvent([](WiFiEvent_t) {
+        Serial.println("[2424S012] AP client disconnected");
+    }, ARDUINO_EVENT_WIFI_AP_STADISCONNECTED);
+
+    if (nvMem.loadConfig(&Settings)) {
+        WiFi.mode(WIFI_STA);
+        WiFi.setSleep(false);
+        applyRoundWifiPower();
+        WiFi.begin();
+        if (waitRoundConnection()) {
+            WiFi.setAutoReconnect(true);
+            Serial.println("[2424S012] Connected: " + WiFi.localIP().toString());
+            return;
+        }
+        Serial.println("[2424S012] Saved Wi-Fi unavailable; starting setup");
+    }
+
+    mMonitor.NerdStatus = NM_waitingConfig;
+    drawSetupScreen();
+
+    for (;;) {
+        WiFi.mode(WIFI_OFF);
+        delay(300);
+        if (!WiFi.mode(WIFI_AP)) {
+            Serial.println("[2424S012] WIFI_AP mode failed");
+            delay(1000);
+            continue;
+        }
+        WiFi.setSleep(false);
+        applyRoundWifiPower();
+
+        const esp_err_t protocol = esp_wifi_set_protocol(WIFI_IF_AP, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G);
+        Serial.printf("[2424S012] AP 802.11b/g only: %s\n", esp_err_to_name(protocol));
+        if (!WiFi.softAP(apName, DEFAULT_WIFIPW, 1, 0, 4)) {
+            Serial.println("[2424S012] softAP failed");
+            delay(1000);
+            continue;
+        }
+
+        delay(250);
+        applyRoundWifiPower();
+        Serial.printf("[2424S012] AP: %s, IP: %s, channel: %d, TX: %.2f dBm\n",
+                      WiFi.softAPSSID().c_str(), WiFi.softAPIP().toString().c_str(),
+                      WiFi.channel(), static_cast<int>(WiFi.getTxPower()) / 4.0);
+        wifi_config_t apConfig{};
+        if (esp_wifi_get_config(WIFI_IF_AP, &apConfig) == ESP_OK)
+            Serial.printf("[2424S012] Hidden SSID: %u\n", apConfig.ap.ssid_hidden);
+        roundDhcpStatus();
+
+        String ssid, password;
+        TSettings candidate = Settings;
+        bool submitted = false;
+        WebServer server(80);
+        server.on("/", HTTP_GET, [&]() {
+            Serial.println("[2424S012] HTTP GET /");
+            server.send(200, "text/html", R"HTML(<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1"><title>NerdMiner setup</title><style>body{font:16px system-ui;max-width:420px;margin:24px auto;padding:0 16px}label{display:block;margin:12px 0}input:not([type=checkbox]){box-sizing:border-box;width:100%;padding:10px}button{padding:12px;width:100%}</style><h2>NerdMiner setup</h2><form action="/save" method="post"><label>Wi-Fi SSID<input name="ssid" required maxlength="32"></label><label>Wi-Fi password<input name="password" type="password" maxlength="64"></label><label>Bitcoin address<input name="wallet" required maxlength="79"></label><label>Pool<input name="pool" value="public-pool.io" required maxlength="79"></label><label>Port<input name="port" type="number" value="3333" min="1" max="65535" required></label><label>Pool password<input name="poolpass" value="x" maxlength="79"></label><label>UTC offset<input name="timezone" type="number" value="1" min="-12" max="14" required></label><label><input type="checkbox" name="stats"> Save mining statistics</label><button>Connect and save</button></form></html>)HTML");
+        });
+        server.on("/health", HTTP_GET, [&]() {
+            server.send(200, "text/plain", "NerdMiner HTTP OK");
+        });
+        server.on("/save", HTTP_POST, [&]() {
+            const String newSsid = server.arg("ssid");
+            const String newPassword = server.arg("password");
+            const String wallet = server.arg("wallet");
+            const String pool = server.arg("pool");
+            const String poolPass = server.arg("poolpass");
+            const long port = server.arg("port").toInt();
+            const long zone = server.arg("timezone").toInt();
+            if (!newSsid.length() || newSsid.length() > 32 || newPassword.length() > 64 ||
+                (newPassword.length() && newPassword.length() < 8) ||
+                !wallet.length() || wallet.length() >= sizeof(candidate.BtcWallet) ||
+                !pool.length() || pool.length() > 79 || poolPass.length() >= sizeof(candidate.PoolPassword) ||
+                port < 1 || port > 65535 || zone < -12 || zone > 14) {
+                server.send(400, "text/plain", "Invalid configuration. Return to setup and retry.");
+                return;
+            }
+            ssid = newSsid;
+            password = newPassword;
+            candidate.PoolAddress = pool;
+            strlcpy(candidate.BtcWallet, wallet.c_str(), sizeof(candidate.BtcWallet));
+            strlcpy(candidate.PoolPassword, poolPass.c_str(), sizeof(candidate.PoolPassword));
+            candidate.PoolPort = port;
+            candidate.Timezone = zone;
+            candidate.saveStats = server.hasArg("stats");
+            server.send(200, "text/plain", "Connecting to Wi-Fi. If the connection fails, reconnect to NerdMinerAP and retry.");
+            submitted = true;
+        });
+        server.onNotFound([&]() {
+            server.sendHeader("Location", "http://192.168.4.1/");
+            server.send(302, "text/plain", "");
+        });
+        server.begin();
+        Serial.printf("[2424S012] HTTP ready on port 80; heap=%u\n", ESP.getFreeHeap());
+        Serial.println("[2424S012] USB setup: send CONFIG followed by a JSON object and newline.");
+        String usbLine;
+        bool usbOverflow = false;
+        unsigned long lastLog = millis();
+        while (!submitted) {
+            server.handleClient();
+            while (Serial.available() && !submitted) {
+                const char ch = static_cast<char>(Serial.read());
+                if (ch == '\r') continue;
+                if (ch != '\n') {
+                    if (usbLine.length() < 1024 && !usbOverflow) usbLine += ch;
+                    else usbOverflow = true;
+                    continue;
+                }
+                if (!usbOverflow && usbLine.startsWith("CONFIG ")) {
+                    StaticJsonDocument<768> doc;
+                    const auto error = deserializeJson(doc, usbLine.c_str() + 7);
+                    if (!error) {
+                        const String newSsid = doc["ssid"] | "";
+                        const String newPassword = doc["password"] | "";
+                        const String wallet = doc["wallet"] | "";
+                        const String pool = doc["pool"] | DEFAULT_POOLURL;
+                        const String poolPass = doc["poolpass"] | DEFAULT_POOLPASS;
+                        const int port = doc["port"] | DEFAULT_POOLPORT;
+                        const int zone = doc["timezone"] | DEFAULT_TIMEZONE;
+                        if (newSsid.length() && newSsid.length() <= 32 &&
+                            newPassword.length() <= 64 &&
+                            (!newPassword.length() || newPassword.length() >= 8) &&
+                            wallet.length() && wallet.length() < sizeof(candidate.BtcWallet) &&
+                            pool.length() && pool.length() <= 79 &&
+                            poolPass.length() < sizeof(candidate.PoolPassword) &&
+                            port >= 1 && port <= 65535 && zone >= -12 && zone <= 14) {
+                            ssid = newSsid;
+                            password = newPassword;
+                            candidate.PoolAddress = pool;
+                            strlcpy(candidate.BtcWallet, wallet.c_str(), sizeof(candidate.BtcWallet));
+                            strlcpy(candidate.PoolPassword, poolPass.c_str(), sizeof(candidate.PoolPassword));
+                            candidate.PoolPort = port;
+                            candidate.Timezone = zone;
+                            candidate.saveStats = doc["stats"] | false;
+                            submitted = true;
+                            Serial.println("[2424S012] USB configuration accepted; connecting to Wi-Fi");
+                        } else {
+                            Serial.println("[2424S012] Invalid USB configuration fields");
+                        }
+                    } else {
+                        Serial.println("[2424S012] Invalid USB JSON");
+                    }
+                } else if (usbOverflow) {
+                    Serial.println("[2424S012] USB configuration too long");
+                }
+                usbLine = "";
+                usbOverflow = false;
+            }
+            if (millis() - lastLog >= 10000UL) {
+                lastLog = millis();
+                Serial.printf("[2424S012] Portal alive: clients=%u heap=%u\n",
+                              WiFi.softAPgetStationNum(), ESP.getFreeHeap());
+                roundDhcpStatus();
+            }
+            delay(10);
+        }
+
+        delay(750);
+        server.stop();
+        WiFi.mode(WIFI_OFF);
+        delay(300);
+        WiFi.mode(WIFI_STA);
+        WiFi.setSleep(false);
+        applyRoundWifiPower();
+        WiFi.begin(ssid.c_str(), password.c_str());
+        if (waitRoundConnection()) {
+            if (nvMem.saveConfig(&candidate)) {
+                Settings = candidate;
+                WiFi.setAutoReconnect(true);
+                Serial.println("[2424S012] Connected: " + WiFi.localIP().toString());
+                return;
+            }
+            Serial.println("[2424S012] Could not save settings; reopening portal");
+        } else {
+            Serial.println("[2424S012] Wi-Fi connection failed; reopening portal");
+        }
+    }
+}
+#endif
+
 void init_WifiManager()
 {
 #ifdef MONITOR_SPEED
@@ -140,6 +370,11 @@ void init_WifiManager()
     // Check for custom AP name from flasher config, otherwise use default
     String customAPName = readCustomAPName();
     const char* apName = customAPName.length() > 0 ? customAPName.c_str() : DEFAULT_SSID;
+
+#if defined(ESP32_2424S012)
+    initRoundWifi(apName);
+    return;
+#endif
 
     //Init pin 15 to eneble 5V external power (LilyGo bug)
 #ifdef PIN_ENABLE5V
@@ -159,7 +394,19 @@ void init_WifiManager()
     }
 #endif
     // Explicitly set WiFi mode
+#if defined(ESP32_2424S012)
+    // Reapply after either interface starts, including WiFiManager AP transitions.
+    WiFi.onEvent([](WiFiEvent_t event) {
+        applyRoundWifiPower();
+    }, ARDUINO_EVENT_WIFI_STA_START);
+    WiFi.onEvent([](WiFiEvent_t event) {
+        applyRoundWifiPower();
+    }, ARDUINO_EVENT_WIFI_AP_START);
+#endif
     WiFi.mode(WIFI_STA);
+#if defined(ESP32_2424S012)
+    applyRoundWifiPower();
+#endif
 
     if (!nvMem.loadConfig(&Settings))
     {
@@ -233,7 +480,7 @@ void init_WifiManager()
   }
   WiFiManagerParameter save_stats_to_nvs("SaveStatsToNVS", "Save mining statistics to flash memory.", "T", 2, checkboxParams, WFM_LABEL_AFTER);
   // Text box (String) - 80 characters maximum
-  WiFiManagerParameter password_text_box("Poolpassword - Optional", "Pool password", Settings.PoolPassword, 80);
+  WiFiManagerParameter password_text_box("Poolpassword", "Pool password", Settings.PoolPassword, 80);
 
   // Add all defined parameters
   wm.addParameter(&pool_text_box);
@@ -430,7 +677,9 @@ int oldStatus = 0;
 
 void wifiManagerProcess() {
 
+#if !defined(ESP32_2424S012)
     wm.process(); // avoid delays() in loop when non-blocking and other long running code
+#endif
 
     int newStatus = WiFi.status();
     if (newStatus != oldStatus) {
